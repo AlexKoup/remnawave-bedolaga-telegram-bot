@@ -19,7 +19,7 @@ import structlog
 from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import delete, inspect as sa_inspect, select
-from sqlalchemy.exc import PendingRollbackError
+from sqlalchemy.exc import NoResultFound, PendingRollbackError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.exc import StaleDataError
@@ -375,12 +375,34 @@ class RemnaWaveWebhookService:
 
     async def _process_user_event(self, db: AsyncSession, event_name: str, data: dict, handler: Any) -> bool:
         """Resolve user and execute user-scoped handler."""
+
+        # Полное удаление было инициировано самим ботом.
+        # Локальный сценарий удаления самостоятельно завершает очистку БД,
+        # поэтому повторно обрабатывать user.deleted не нужно.
+        if event_name == 'user.deleted' and self._is_intentional_panel_deletion_event(data):
+            panel_user_id, _ = self._extract_panel_identity(data)
+            logger.info(
+                'Skipping webhook for intentionally deleted panel user',
+                event_name=event_name,
+                panel_user_id=panel_user_id,
+            )
+            return True
+
         user, subscription = await self._resolve_user_and_subscription(db, data)
         if user and event_name == 'user.deleted':
             # A merge may commit after the first lookup, transferring identity
             # and deleting the selected row. Serialize with merge, refresh, then
             # resolve again before any destructive handler side effects.
-            await lock_user_for_update(db, user)
+            try:
+                await lock_user_for_update(db, user)
+            except NoResultFound:
+                logger.info(
+                    'RemnaWave user.deleted skipped: user was concurrently deleted',
+                    event_name=event_name,
+                    user_id=user.id,
+                )
+                await db.rollback()
+                return True
             user, subscription = await self._resolve_user_and_subscription(db, data)
         if not user:
             panel_user_id, short_uuid = self._extract_panel_identity(data)

@@ -6,6 +6,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy.exc import NoResultFound
 from starlette.requests import Request
 
 from app.config import settings
@@ -153,3 +154,57 @@ def test_intentional_panel_deletion_guard_respects_hard_cap(monkeypatch: pytest.
     # 4 should NOT be stored (cap reached)
     assert 4 not in RemnaWaveWebhookService._intentional_panel_deletions_by_id
     assert set(RemnaWaveWebhookService._intentional_panel_deletions_by_id) == {1, 2, 3}
+
+
+@pytest.mark.anyio('asyncio')
+async def test_user_deleted_skips_intentional_panel_deletion(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = RemnaWaveWebhookService(AsyncMock())
+    db = AsyncMock()
+    handler = AsyncMock()
+
+    service.mark_intentional_panel_deletion(panel_user_ids=[123])
+
+    resolve = AsyncMock()
+    monkeypatch.setattr(service, '_resolve_user_and_subscription', resolve)
+
+    result = await service._process_user_event(
+        db,
+        'user.deleted',
+        {'id': 123},
+        handler,
+    )
+
+    assert result is True
+    resolve.assert_not_awaited()
+    handler.assert_not_awaited()
+
+
+@pytest.mark.anyio('asyncio')
+async def test_user_deleted_handles_missing_row_during_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = RemnaWaveWebhookService(AsyncMock())
+    db = AsyncMock()
+    handler = AsyncMock()
+    user = SimpleNamespace(id=123)
+
+    monkeypatch.setattr(
+        service,
+        '_resolve_user_and_subscription',
+        AsyncMock(return_value=(user, None)),
+    )
+    lock = AsyncMock(side_effect=NoResultFound())
+    monkeypatch.setattr(
+        'app.services.remnawave_webhook_service.lock_user_for_update',
+        lock,
+    )
+
+    result = await service._process_user_event(
+        db,
+        'user.deleted',
+        {'id': 123},
+        handler,
+    )
+
+    assert result is True
+    lock.assert_awaited_once()
+    db.rollback.assert_awaited_once()
+    handler.assert_not_awaited()
